@@ -165,6 +165,8 @@ compress_gzip_bad_trailer :: proc(t: ^testing.T) {
 		{len(raw) - 8, compress.GZIP_Error.Payload_CRC_Invalid},
 		{len(raw) - 4, compress.GZIP_Error.Payload_Length_Invalid},
 		{0,            compress.GZIP_Error.Invalid_GZIP_Signature},
+		{2,            compress.General_Error.Unknown_Compression_Method},
+		{3,            compress.GZIP_Error.Reserved_Flag_Set},
 	}) {
 		raw[c.offset] ~= 0x55
 		output: [dynamic]byte
@@ -176,6 +178,51 @@ compress_gzip_bad_trailer :: proc(t: ^testing.T) {
 		}
 		raw[c.offset] ~= 0x55
 	}
+
+	long := make([]byte, 1000)
+	defer delete(long)
+	for &b, i in long {
+		b = u8(i)
+	}
+	stored: [dynamic]byte
+	defer delete(stored)
+	testing.expect_value(t, deflate.compress_gzip(&stored, long, .Stored), nil)
+	copy(stored[len(stored) - 4:], []byte{1, 0, 0, 0})
+	output: [dynamic]byte
+	defer delete(output)
+	testing.expect_value(t, deflate.decompress_gzip(&output, stored[:]), compress.Error(compress.GZIP_Error.Payload_Length_Invalid))
+
+	// A size of 1 leaves 256 bytes of room, too little for the fast loop, and the match leaves
+	// `written` odd, so the second literal of a pair reaches the end of the room.
+	c: D64_Code
+	d64_fixed_code(&c)
+	b: D64_Bits
+	defer delete(b.buf)
+	d64_put(&b, 1, 1)
+	d64_put(&b, 1, 2)
+	want: [dynamic]byte
+	defer delete(want)
+	for x in "abc" {
+		d64_put_literal(&b, &c, int(x))
+		append(&want, u8(x))
+	}
+	d64_put_match(&b, &c, 258, 0, 0, 0, .Deflate)
+	append(&want, 'c', 'c', 'c', 'c')
+	for _ in 0..<300 {
+		d64_put_literal(&b, &c, 'x')
+		append(&want, 'x')
+	}
+	d64_put_literal(&b, &c, 256)
+	d64_align(&b)
+
+	short: [dynamic]byte
+	defer delete(short)
+	append(&short, 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff)
+	append(&short, ..b.buf[:])
+	crc := hash.crc32(want[:])
+	append(&short, u8(crc), u8(crc >> 8), u8(crc >> 16), u8(crc >> 24), 1, 0, 0, 0)
+	clear(&output)
+	testing.expect_value(t, deflate.decompress_gzip(&output, short[:]), compress.Error(compress.GZIP_Error.Payload_Length_Invalid))
 }
 
 @(test)
@@ -364,5 +411,167 @@ compress_deflate_literal_only_blocks :: proc(t: ^testing.T) {
 				testing.expectf(t, unpack_err == nil && bytes.equal(unpacked[:], d.sequence[:]), "k=%v %v format %v: round trip failed: %v", k, level, format, unpack_err)
 			}
 		}
+	}
+}
+
+@(test)
+compress_deflate_optimal_round_trip :: proc(t: ^testing.T) {
+	state := rand.create(0xDEADBEEF1234)
+	rng   := rand.default_random_generator(&state)
+
+	rle := make([]byte, 100_000)
+	defer delete(rle)
+	for &b in rle {
+		b = 'A'
+	}
+
+	noise := make([]byte, 80_000)
+	defer delete(noise)
+	for &b in noise {
+		b = u8(rand.uint32(rng))
+	}
+
+	mixed: [dynamic]byte
+	defer delete(mixed)
+	reserve(&mixed, 180_000)
+	for i in 0 ..< 45_000 {
+		append(&mixed, u8(i & 3))
+	}
+	phrase := "The quick brown fox jumps over the lazy dog. 0123456789 "
+	for len(mixed) < 95_000 {
+		for b in transmute([]byte)phrase {
+			append(&mixed, b)
+		}
+		append(&mixed, u8(rand.uint32(rng) & 15))
+	}
+	for len(mixed) < 135_000 {
+		append(&mixed, u8(rand.uint32(rng)))
+	}
+	for len(mixed) < 180_000 {
+		v := u8((len(mixed) * 7) & 0x3F)
+		append(&mixed, v, v, v, v ~ 1)
+	}
+
+	Case :: struct {
+		name: string,
+		data: []byte,
+	}
+	cases := [?]Case{
+		{"empty", {}},
+		{"one",   {42}},
+		{"tiny",  transmute([]byte)string("hello optimal deflate!")},
+		{"rle",   rle},
+		{"noise", noise},
+		{"mixed", mixed[:]},
+	}
+
+	for tc in cases {
+		for format in Deflate_Format {
+			packed: [dynamic]byte
+			defer delete(packed)
+			err: compress.Error
+			switch format {
+			case .Raw:  err = deflate.compress_raw_optimal(&packed, tc.data, {iterations = 5})
+			case .ZLIB: err = deflate.compress_zlib_optimal(&packed, tc.data, {iterations = 5})
+			case .GZIP: err = deflate.compress_gzip_optimal(&packed, tc.data, {iterations = 5})
+			}
+			testing.expectf(t, err == nil, "%v %v: optimal compress failed: %v", tc.name, format, err)
+			if err != nil {
+				continue
+			}
+
+			unpacked: [dynamic]byte
+			defer delete(unpacked)
+			unpack_err: compress.Error
+			switch format {
+			case .Raw:  unpack_err = deflate.decompress_raw(&unpacked, packed[:], len(tc.data))
+			case .ZLIB: unpack_err = deflate.decompress_zlib(&unpacked, packed[:], len(tc.data))
+			case .GZIP: unpack_err = deflate.decompress_gzip(&unpacked, packed[:], len(tc.data))
+			}
+			testing.expectf(t, unpack_err == nil && bytes.equal(unpacked[:], tc.data), "%v %v: round trip mismatch: %v", tc.name, format, unpack_err)
+
+			if tc.name == "mixed" && format == .ZLIB {
+				level10: [dynamic]byte
+				defer delete(level10)
+				testing.expect_value(t, deflate.compress_zlib(&level10, tc.data, .Level_10), nil)
+				testing.expectf(t, len(packed) < len(level10), "mixed zlib: optimal (%v) should beat Level_10 (%v)", len(packed), len(level10))
+			}
+		}
+	}
+}
+
+@(test)
+compress_deflate_optimal_options_and_errors :: proc(t: ^testing.T) {
+	sample := make([]byte, 40_000)
+	defer delete(sample)
+	for &b, i in sample {
+		b = u8((i * 13 + i / 257) & 0xFF)
+	}
+
+	out: [dynamic]byte
+	defer delete(out)
+
+	testing.expect_value(t, deflate.compress_raw_optimal(nil, sample), compress.Error(compress.General_Error.Incompatible_Options))
+	testing.expect_value(t, deflate.compress_raw_optimal(&out, sample, {iterations = -1}), compress.Error(compress.General_Error.Incompatible_Options))
+	testing.expect_value(t, deflate.compress_raw_optimal(&out, sample, {max_block_splits = -1}), compress.Error(compress.General_Error.Incompatible_Options))
+	testing.expect_value(t, deflate.compress_zlib_optimal(&out, sample, {}, {max_output_size = -1}), compress.Error(compress.General_Error.Incompatible_Options))
+	testing.expect_value(t, deflate.compress_gzip_optimal(&out, sample, {}, {max_memory = -1}), compress.Error(compress.General_Error.Incompatible_Options))
+
+	testing.expect_value(t, deflate.compress_zlib_optimal(&out, sample, {iterations = 2}, {max_output_size = 4}), compress.Error(compress.General_Error.Output_Too_Short))
+	testing.expect_value(t, len(out), 0)
+
+	testing.expect_value(t, deflate.compress_zlib_optimal(&out, sample, {iterations = 2}, {max_memory = 1024}), compress.Error(compress.General_Error.Memory_Limit_Exceeded))
+	testing.expect_value(t, len(out), 0)
+
+	cancel_progress :: proc(p: compress.Progress, user_data: rawptr) -> bool {
+		return true
+	}
+	testing.expect_value(t, deflate.compress_raw_optimal(&out, sample, {iterations = 2}, {progress = cancel_progress}), compress.Error(compress.General_Error.Canceled))
+}
+
+@(test)
+compress_deflate_optimal_progress :: proc(t: ^testing.T) {
+	Log :: struct {
+		calls:     int,
+		cancel_at: int,
+		last_in:   i64,
+		monotone:  bool,
+		total_in:  i64,
+	}
+	log_progress :: proc(p: compress.Progress, user_data: rawptr) -> bool {
+		l := (^Log)(user_data)
+		l.calls   += 1
+		l.monotone = l.monotone && p.bytes_in >= l.last_in && p.bytes_in <= p.total_in
+		l.last_in  = p.bytes_in
+		l.total_in = p.total_in
+		return l.calls == l.cancel_at
+	}
+
+	sample := make([]byte, 40_000)
+	defer delete(sample)
+	for &b, i in sample {
+		b = u8((i * 13 + i / 257) & 0xFF)
+	}
+
+	plain: [dynamic]byte
+	defer delete(plain)
+	testing.expect_value(t, deflate.compress_zlib_optimal(&plain, sample, {iterations = 5}), nil)
+
+	l := Log{monotone = true}
+	logged: [dynamic]byte
+	defer delete(logged)
+	testing.expect_value(t, deflate.compress_zlib_optimal(&logged, sample, {iterations = 5}, {progress = log_progress, progress_data = &l, progress_interval = 4096}), nil)
+	testing.expect(t, bytes.equal(plain[:], logged[:]))
+	testing.expect(t, l.monotone)
+	testing.expect(t, l.calls > 10)
+	testing.expect_value(t, l.last_in, i64(len(sample)))
+	testing.expect_value(t, l.total_in, i64(len(sample)))
+
+	for cancel_at in 1 ..= l.calls {
+		canceled := Log{monotone = true, cancel_at = cancel_at}
+		out: [dynamic]byte
+		err := deflate.compress_zlib_optimal(&out, sample, {iterations = 5}, {progress = log_progress, progress_data = &canceled, progress_interval = 4096})
+		testing.expectf(t, err == compress.General_Error.Canceled && len(out) == 0, "cancel at %d: %v, %d bytes", cancel_at, err, len(out))
+		delete(out)
 	}
 }

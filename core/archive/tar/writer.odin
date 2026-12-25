@@ -216,7 +216,7 @@ _writer_init :: proc(tw: ^Writer, s: io.Stream, options: Writer_Options) -> (err
 	#partial switch options.compression {
 	case .Deflate:
 		deflate_level := deflate.Deflate_Level(level) if has_level else .Default
-		deflate.writer_init(&tw.deflate, s, .Gzip, deflate_level, codec, tw.allocator) or_return
+		deflate.writer_init(&tw.deflate, s, .Gzip, deflate_level, codec, allocator = tw.allocator) or_return
 		tw.out = deflate.writer_to_stream(&tw.deflate)
 	case .BZip2:
 		bzip2_level := bzip2.Level(level) if has_level else .Default
@@ -835,14 +835,8 @@ _progress :: proc(tw: ^Writer, p: ^Pending_Entry, done: i64) -> (err: Error) {
 @(private)
 _entry_name :: proc(tw: ^Writer, path: string, directory: bool) -> (err: Error) {
 	clear(&tw.name)
-	name := path
-	when ODIN_OS == .Windows {
-		if len(name) >= 2 && name[1] == ':' {
-			name = name[2:]
-		}
-	}
-	append(&tw.name, name) or_return
-	when ODIN_OS == .Windows {
+	append(&tw.name, archive._strip_volume(path)) or_return
+	when ODIN_OS == .Windows || ODIN_OS == .UEFI {
 		for &c in tw.name {
 			if c == '\\' {
 				c = '/'
