@@ -35,12 +35,12 @@ QUEUE_SIZE :: #config(ODIN_NBIO_QUEUE_SIZE, 2048)
 @(private="package")
 uring_init :: proc(l: ^Event_Loop, alloc: mem.Allocator) -> (err: General_Error) {
 	params := uring.DEFAULT_PARAMS
-	params.flags += {.SUBMIT_ALL, .SINGLE_ISSUER, .DEFER_TASKRUN}
+	params.flags += {.SUBMIT_ALL, .SINGLE_ISSUER, .DEFER_TASKRUN, .TASKRUN_FLAG}
 
 	uerr := uring.init(&l.uring.ring, &params, QUEUE_SIZE)
 	if uerr == .EINVAL {
 		params = uring.DEFAULT_PARAMS
-		params.flags += {.SUBMIT_ALL, .COOP_TASKRUN, .SINGLE_ISSUER}
+		params.flags += {.SUBMIT_ALL, .COOP_TASKRUN, .SINGLE_ISSUER, .TASKRUN_FLAG}
 		uerr = uring.init(&l.uring.ring, &params, QUEUE_SIZE)
 	}
 	used_bare_tier := false
@@ -410,6 +410,8 @@ handle_completed :: proc(op: ^Operation, res: i32) {
 				op.dial.socket = 0
 				op.dial._impl.has_socket = false
 			}
+		case .Recv:
+			_ = recv_callback(op, res)
 		case .Open:
 			delete(op.open._impl.cpath, op.l.allocator)
 			op.open._impl.cpath = nil
@@ -672,7 +674,7 @@ recv_callback :: proc(op: ^Operation, res: i32) -> bool {
 		}
 
 		if op.recv.all && op.recv.received < op.recv._impl.bufs.total {
-			if op._impl.uring.timed_out {
+			if op.canceled || op._impl.uring.timed_out {
 				op.recv.err = TCP_Recv_Error.Timeout
 				return true
 			}
