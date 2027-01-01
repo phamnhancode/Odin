@@ -122,12 +122,14 @@ uring_init :: proc(l: ^Event_Loop, alloc: mem.Allocator) -> (err: General_Error)
 
 @(private="package")
 uring_destroy :: proc(l: ^Event_Loop) {
+	// Destroy ring before wake_fd because ring might reference it.
+	uring.destroy(&l.uring.ring)
+
 	linux.close(l.wake_fd)
 	free(l.uring.wake, l.allocator)
 
 	queue.destroy(&l.uring.unqueued)
 	queue.destroy(&l.uring.completed)
-	uring.destroy(&l.uring.ring)
 }
 
 @(private="package")
@@ -562,6 +564,8 @@ dial_callback :: proc(op: ^Operation, res: i32) {
 			op.dial.err = net._dial_error(errno)
 		}
 		close(op.dial.socket)
+		op.dial.socket = 0
+		op.dial._impl.has_socket = false
 	}
 }
 
@@ -590,7 +594,7 @@ close_exec :: proc(op: ^Operation) {
 
 close_callback :: proc(op: ^Operation, res: i32) {
 	assert(op.type == .Close)
-	op.close.err = FS_Error(linux.Errno(-res))
+	op.close.err = _fs_error(linux.Errno(-res))
 }
 
 recv_exec :: proc(op: ^Operation) {
@@ -805,7 +809,7 @@ write_callback :: proc(op: ^Operation, res: i32) -> bool {
 			write_exec(op)
 			return false
 		}
-		op.write.err = FS_Error(errno)
+		op.write.err = _fs_error(errno)
 		return true
 	}
 
@@ -849,7 +853,7 @@ read_callback :: proc(op: ^Operation, res: i32) -> bool {
 			read_exec(op)
 			return false
 		}
-		op.read.err = FS_Error(errno)
+		op.read.err = _fs_error(errno)
 		return true
 	} else if res == 0 {
 		if op.read.read == 0 {
@@ -989,7 +993,7 @@ sendfile_exec :: proc(op: ^Operation, splice := true) {
 		rw: [2]linux.Fd
 		err := linux.pipe2(&rw, {.NONBLOCK, .CLOEXEC})
 		if err != nil {
-			op.sendfile.err = FS_Error(err)
+			op.sendfile.err = _fs_error(err)
 			push_completed(op.l, op)
 			return
 		}
@@ -1083,7 +1087,7 @@ splice_callback :: proc(op: ^Operation, res: i32) -> bool {
 			assert(sendfile_op.type == .Send_File)
 
 			sendfile_op.sendfile._impl.splice = nil
-			sendfile_op.sendfile.err = FS_Error(errno)
+			sendfile_op.sendfile.err = _fs_error(errno)
 			return true
 		}
 	}
@@ -1227,7 +1231,7 @@ open_callback :: proc(op: ^Operation, res: i32) {
 
 	if res < 0 {
 		errno := linux.Errno(-res)
-		op.open.err = FS_Error(errno)
+		op.open.err = _fs_error(errno)
 		return
 	}
 
@@ -1253,7 +1257,7 @@ stat_callback :: proc(op: ^Operation, res: i32) {
 
 	if res < 0 {
 		errno := linux.Errno(-res)
-		op.stat.err = FS_Error(errno)
+		op.stat.err = _fs_error(errno)
 		return
 	}
 
